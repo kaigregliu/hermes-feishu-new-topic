@@ -87,6 +87,20 @@ parsing and `build_session_key()`, and whose `event.source` is mutable:
 
 No core changes, no `config.yaml` changes.
 
+**Text batching (v0.3.6).** The official Feishu adapter batches rapid text messages, and only
+`is_command()` messages — those starting with `/` — skip it. `#new` starts with `#`, so trigger
+messages were always batched, and a merge appends the texts while moving `message_id` to the last
+message: two `#new` in a row opened **one** topic with the second swallowed as body text, and a
+single `#new` opened its topic on the wrong anchor.
+
+The plugin therefore also registers a platform handler
+(`ctx.register_platform_handler("feishu", …)`) that wraps the adapter's `_dispatch_inbound_event`.
+A trigger message skips batching and dispatches directly, after flushing any pending batch for its
+own key so order is preserved. Dispatch is serialised per batch key, so two triggers arriving
+concurrently cannot invert. A `#new` caption on an attachment is left to the adapter's native media
+batching — pulling it out alone would strand the preceding attachments in the old session.
+On cores without `register_platform_handler` the plugin registers the hook only.
+
 ### Install
 
 ```bash
@@ -155,9 +169,12 @@ created.
 - **State:** a dedupe map (15 min TTL, ≤40 entries) in the plugin context, persisted by Hermes to
   `~/.hermes/plugin-data/<plugin>/state.json`. Each entry is keyed by the Feishu `message_id` it came
   from and holds `{thread_id, timestamp}` — message ids and topic ids, no message content.
-- **Hermes surfaces:** the `pre_gateway_dispatch` hook, plus read-only access to the receiving bot's
-  adapter (`_delivery_adapter_for`) and its Feishu client. No rebinding of core objects, and no
-  guessing an adapter from the profile or the default bot.
+- **Hermes surfaces:** the `pre_gateway_dispatch` hook, read-only access to the receiving bot's
+  adapter (`_delivery_adapter_for`) and its Feishu client, and — since v0.3.6 — one platform
+  handler that **wraps** the adapter class's `_dispatch_inbound_event` so triggers can bypass text
+  batching. That wrap is the one place the plugin changes a core object's behaviour: it only adds a
+  branch for trigger messages and delegates everything else to the original method. No guessing an
+  adapter from the profile or the default bot.
 - **Authorisation:** a message is only rewritten after the gateway's own authorisation probe
   (`_is_user_authorized_for_source`) says yes. With no such probe, the plugin does nothing — fail
   closed, never "open the topic anyway".
@@ -168,7 +185,7 @@ created.
 
 ```bash
 pip install lark-oapi         # the recall path builds a real DeleteMessageRequest
-python tests/test_plugin.py   # expect: 20/20 passed
+python tests/test_plugin.py   # expect: 29/29 passed
 ```
 
 No Hermes installation needed — the suite drives the hook with fake adapters, events and context.
@@ -176,7 +193,10 @@ Covers: trigger and prefix stripping, full-width and case forms, plain text unto
 untouched, `#news` boundary, bare `#new`, in-topic degradation, creation failure, duplicate reuse
 (sequential and concurrent), the receiving bot winning over a profile's own bot, unauthorised sender,
 a gateway without the authorisation probe or the delivery resolver (fail closed), voice phrasings
-(including ASR spacing and phrase-inside-body), long body.
+(including ASR spacing and phrase-inside-body), long body, and the text-batching bypass added in
+v0.3.6 (triggers skip the official adapter's text batching, so two `#new` in a row open two topics;
+a pending batch is flushed first so order is preserved; concurrent triggers stay ordered; a `#new`
+caption on an attachment keeps the adapter's native media batching).
 
 ### License
 
@@ -258,6 +278,17 @@ Hermes 的会话键来自 `platform + chat_id + thread_id`，所以「新话题 
 
 不改内核、不改 `config.yaml`。
 
+**文本批处理（v0.3.6）。** 官方飞书适配器会把连发的文本消息合并成一条，而只有 `is_command()`
+的消息（以 `/` 开头）才跳过它。`#new` 以 `#` 开头，所以触发词消息必然进批处理；合并时适配器
+会把文本拼接起来、并把 `message_id` 漂到最后一条消息：连发两条 `#new` 只会开**一个**话题、第二条
+被吞成正文，单条 `#new` 的话题也会开在错误的锚点上。
+
+因此插件还注册了一个平台 handler（`ctx.register_platform_handler("feishu", …)`），包住适配器的
+`_dispatch_inbound_event`：触发词消息跳过批处理直接投递，投递前先把同 key 排队的那批发掉以保顺序。
+整个 dispatch 按 batch key 串行，两个并发触发词不会倒置。带附件的 `#new`（caption 恰好是 `#new`）
+交回适配器原生的媒体批处理 —— 单独抽走会让前面的附件留在旧会话里。
+在没有 `register_platform_handler` 的旧内核上，插件只注册 hook。
+
 ### 安装
 
 ```bash
@@ -318,9 +349,11 @@ in_process`，这也是默认值）。manifest 声明 `requires_hermes: ">=0.22"
 - **状态：** 插件上下文里存一份去重表（15 分钟 TTL，最多 40 条），Hermes 会把它落到
   `~/.hermes/plugin-data/<plugin>/state.json`。每条以来源的飞书 `message_id` 为键，值只有
   `{thread_id, 时间戳}` —— 消息 id 与话题 id，没有消息正文。
-- **用到的 Hermes 接口：** `pre_gateway_dispatch` 钩子，以及对「接收消息的 bot」适配器
-  （`_delivery_adapter_for`）与其飞书客户端的**只读**访问。不挂接（rebind）任何内核对象，
-  也不按 profile 或默认 bot 去猜适配器。
+- **用到的 Hermes 接口：** `pre_gateway_dispatch` 钩子、对「接收消息的 bot」适配器
+  （`_delivery_adapter_for`）与其飞书客户端的**只读**访问，以及 v0.3.6 起的一个平台 handler ——
+  它**包装**了适配器类的 `_dispatch_inbound_event`，让触发词能绕过文本批处理。这是插件唯一一处
+  改动内核对象行为的地方：只给触发词消息加一个分支，其余一律委托给原方法。
+  不按 profile 或默认 bot 去猜适配器。
 - **授权：** 只有当网关自己的授权探针（`_is_user_authorized_for_source`）放行时才会改写消息；
   探针不存在就什么都不做 —— fail closed，绝不「先开了再说」。
 - **语言：** 插件附加的提示（空正文占位语、话题内提示、失败提示）目前只有中文，不随用户语言切换。
@@ -329,14 +362,16 @@ in_process`，这也是默认值）。manifest 声明 `requires_hermes: ">=0.22"
 
 ```bash
 pip install lark-oapi         # 撤回路径会构造真实的 DeleteMessageRequest
-python tests/test_plugin.py   # 期望：20/20 passed
+python tests/test_plugin.py   # 期望：29/29 passed
 ```
 
 不需要装 Hermes —— 用假的适配器、事件和上下文直接驱动钩子。
 覆盖：触发与去前缀、全角与大小写、普通消息不动、单个 `#` 系列不动、`#news` 边界、只发 `#new`、
 话题内降级、建话题失败降级、重复投递复用（顺序与并发）、多 profile 下「接收 bot 优先于运行
 profile 自己的 bot」、未授权不触发、网关缺授权探针或缺 delivery 解析器时 fail closed、
-语音各种说法（含 ASR 断字与句中不触发）、长正文照常开。
+语音各种说法（含 ASR 断字与句中不触发）、长正文照常开，以及 v0.3.6 加的文本批处理旁路
+（触发词跳过官方适配器的文本批处理，连发两条 `#new` 各开各的话题；先发掉排队批次保顺序；
+并发触发词不倒置；带附件的 `#new` 保持适配器原生的媒体批处理）。
 
 ### 许可
 
