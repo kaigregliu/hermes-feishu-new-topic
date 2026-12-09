@@ -96,6 +96,87 @@ def register(ctx):
     ctx.register_hook("pre_gateway_dispatch", _pre)
     logger.info("[feishu-new-topic] pre_gateway_dispatch registered")
 
+    # 2026-12-09：官方 feishu 插件的适配器带文本批处理（text batching），触发词消息必须绕开它。
+    # 拿不到这个扩展点的旧内核上照常只注册 hook（批处理不存在，不需要旁路）。
+    register_handler = getattr(ctx, "register_platform_handler", None)
+    if callable(register_handler):
+        try:
+            register_handler("feishu", _install_on_adapter)
+            logger.info("[feishu-new-topic] platform handler registered (text-batching bypass)")
+        except Exception:
+            logger.warning(
+                "[feishu-new-topic] register_platform_handler failed; "
+                "triggers may be merged by text batching",
+                exc_info=True,
+            )
+
+
+# --------------------------------------------------------------------------- #
+# 批处理旁路
+# --------------------------------------------------------------------------- #
+# 为什么需要：官方适配器 `_dispatch_inbound_event` 只让 `is_command()`（要求以 `/` 开头）
+# 的消息绕过文本批处理，而 `#new` 以 `#` 开头 —— 必然进批处理。合并时适配器会做
+#     existing.text = next_text              # "#new A" + "\n" + "#new B"
+#     existing.message_id = event.message_id # 锚点漂到最后一条消息
+# 两个后果：连发两条 #new 只开一个话题、第二条被吞成正文；单条 #new 的话题开在错误锚点上。
+# 所以触发词消息在**进批处理之前**就要拦下来，单独投递。
+def _is_trigger_text(text) -> bool:
+    """这段文本是不是本插件的触发词（marker 或语音短语）。解析失败按「不是」处理。"""
+    try:
+        return _parse_trigger(text or "") is not None
+    except Exception:
+        return False
+
+
+def _install_on_adapter(native, adapter):
+    """给飞书适配器类包一层 ``_dispatch_inbound_event``，让触发词消息绕过文本批处理。"""
+    try:
+        cls = type(adapter)
+        if getattr(cls, "_fnt_bypass_installed", False):
+            return
+        original = getattr(cls, "_dispatch_inbound_event", None)
+        if not callable(original):
+            logger.info(
+                "[feishu-new-topic] adapter has no _dispatch_inbound_event; batching bypass skipped"
+            )
+            return
+        cls._dispatch_inbound_event = _wrap_dispatch_inbound(original)
+        cls._fnt_bypass_installed = True
+        logger.info("[feishu-new-topic] installed text-batching bypass on %s", cls.__name__)
+    except Exception:
+        logger.warning("[feishu-new-topic] batching bypass install failed", exc_info=True)
+
+
+def _wrap_dispatch_inbound(original):
+    """触发词消息：先把同会话攒着的批次发出去（保顺序），再单独投递；其余原样走。"""
+
+    async def _wrapped(self, event):
+        if not _is_trigger_text(getattr(event, "text", "") or ""):
+            return await original(self, event)
+
+        # 触发词不进批处理，但它前面可能已经有一条同会话的普通消息在等静默期。
+        # 先发掉那一条，否则顺序会变成「#new …」抢在它前面。
+        try:
+            flush_now = getattr(self, "_flush_text_batch_now", None)
+            key_fn = getattr(self, "_text_batch_key", None)
+            pending = getattr(self, "_pending_text_batches", None)
+            if callable(flush_now) and callable(key_fn) and isinstance(pending, dict) and pending:
+                key = key_fn(event)
+                if key in pending:
+                    await flush_now(key)
+        except Exception:
+            logger.debug("[feishu-new-topic] pending batch flush failed", exc_info=True)
+
+        direct = getattr(self, "_handle_message_with_guards", None) or getattr(
+            self, "handle_message", None
+        )
+        if not callable(direct):
+            return await original(self, event)
+        return await direct(event)
+
+    _wrapped._fnt_wrapped = True
+    return _wrapped
+
 
 # --------------------------------------------------------------------------- #
 # 主逻辑

@@ -32,9 +32,13 @@ class FakeCtx:
     def __init__(self):
         self.hooks = {}
         self.state = FakeState()
+        self.platform_handlers = []
 
     def register_hook(self, name, cb):
         self.hooks[name] = cb
+
+    def register_platform_handler(self, platform, factory):
+        self.platform_handlers.append((platform, factory))
 
     def register_command(self, *a, **kw):
         raise AssertionError("not used")
@@ -425,6 +429,156 @@ def long_body_opens_topic():
     result = run(hook, event, gateway)
     assert event.source.thread_id == "omt_new001"
     assert result["text"] == body, result
+
+
+# --------------------------------------------------------------------------- #
+# 文本批处理旁路（官方 feishu 插件迁移后引入）
+# --------------------------------------------------------------------------- #
+class FakeBatchingAdapter:
+    """复刻官方适配器的文本批处理：合并文本、把锚点漂到最后一条消息。"""
+
+    def __init__(self):
+        self.platform = Platform("feishu")
+        self.dispatched = []          # 真正进管线的 event
+        self._pending_text_batches = {}
+        self._next_thread = 0
+
+    def _text_batch_key(self, event):
+        return f"batch:{event.source.chat_id}"
+
+    def _enqueue_text_event(self, event):
+        """照抄官方合并语义：text 追加换行拼接，message_id 漂到最后一条。"""
+        key = self._text_batch_key(event)
+        existing = self._pending_text_batches.get(key)
+        if existing is None:
+            self._pending_text_batches[key] = event
+            return
+        existing.text = f"{existing.text}\n{event.text}"
+        existing.message_id = event.message_id
+        existing.source.message_id = event.message_id
+
+    async def _flush_text_batch_now(self, key):
+        event = self._pending_text_batches.pop(key, None)
+        if event is not None:
+            await self._handle_message_with_guards(event)
+
+    async def _handle_message_with_guards(self, event):
+        self.dispatched.append(event)
+
+    async def handle_message(self, event):  # 兜底路径
+        self.dispatched.append(event)
+
+    async def _dispatch_inbound_event(self, event):
+        """官方逻辑：非命令的文本一律进批处理。"""
+        if event.text.startswith("/"):
+            await self._handle_message_with_guards(event)
+            return
+        self._enqueue_text_event(event)
+
+    async def _flush_all(self):
+        for key in list(self._pending_text_batches):
+            await self._flush_text_batch_now(key)
+
+
+def _install_bypass(mod, adapter):
+    """走 register() 注册的平台 handler 工厂，装到 Fake 适配器上。"""
+    ctx = FakeCtx()
+    mod.register(ctx)
+    factories = [f for p, f in ctx.platform_handlers if p == "feishu"]
+    assert factories, "register() 没有注册 feishu 平台 handler"
+    factories[0](None, adapter)
+
+
+@case
+def batching_bypass_registered():
+    """register() 必须注册 feishu 平台 handler（旁路靠它挂上去）。"""
+    mod, ctx, adapter, gateway, hook = build()
+    assert [p for p, _ in ctx.platform_handlers] == ["feishu"], ctx.platform_handlers
+
+
+@case
+def two_triggers_not_merged():
+    """连发两条 #new：各开各的话题，第二条不被吞成第一条的正文。"""
+    mod, ctx, adapter, gateway, hook = build()
+    batcher = FakeBatchingAdapter()
+    _install_bypass(mod, batcher)
+
+    first = FakeEvent("#new 第一件事", message_id="om_1")
+    second = FakeEvent("#new 第二件事", message_id="om_2")
+    asyncio.run(batcher._dispatch_inbound_event(first))
+    asyncio.run(batcher._dispatch_inbound_event(second))
+    asyncio.run(batcher._flush_all())
+
+    texts = [e.text for e in batcher.dispatched]
+    assert texts == ["#new 第一件事", "#new 第二件事"], texts
+    # 两条都保留自己的锚点，没有被合并漂移
+    assert [e.message_id for e in batcher.dispatched] == ["om_1", "om_2"]
+
+
+@case
+def ordinary_text_still_batches():
+    """普通消息照旧走批处理：旁路不能改变非触发词的行为。"""
+    mod, ctx, adapter, gateway, hook = build()
+    batcher = FakeBatchingAdapter()
+    _install_bypass(mod, batcher)
+
+    asyncio.run(batcher._dispatch_inbound_event(FakeEvent("普通消息一", message_id="om_a")))
+    asyncio.run(batcher._dispatch_inbound_event(FakeEvent("普通消息二", message_id="om_b")))
+    assert batcher.dispatched == [], "普通消息不该被旁路提前投递"
+    asyncio.run(batcher._flush_all())
+    assert len(batcher.dispatched) == 1, batcher.dispatched
+    assert batcher.dispatched[0].text == "普通消息一\n普通消息二"
+
+
+@case
+def trigger_flushes_pending_ordinary_message():
+    """#new 前面攒着的普通消息要先发掉，顺序不能被 #new 抢到前面。"""
+    mod, ctx, adapter, gateway, hook = build()
+    batcher = FakeBatchingAdapter()
+    _install_bypass(mod, batcher)
+
+    asyncio.run(batcher._dispatch_inbound_event(FakeEvent("先说这句", message_id="om_first")))
+    asyncio.run(batcher._dispatch_inbound_event(FakeEvent("#new 接着开话题", message_id="om_second")))
+
+    texts = [e.text for e in batcher.dispatched]
+    assert texts == ["先说这句", "#new 接着开话题"], texts
+    assert batcher._pending_text_batches == {}, "触发词不该留在批处理里"
+
+
+@case
+def voice_trigger_also_bypasses():
+    """语音短语触发同样要绕开批处理。"""
+    mod, ctx, adapter, gateway, hook = build()
+    batcher = FakeBatchingAdapter()
+    _install_bypass(mod, batcher)
+
+    asyncio.run(batcher._dispatch_inbound_event(FakeEvent("开启一个新话题 核一下报价", message_id="om_v")))
+    assert len(batcher.dispatched) == 1, batcher.dispatched
+    assert batcher.dispatched[0].text == "开启一个新话题 核一下报价"
+
+
+@case
+def bypass_install_is_idempotent():
+    """重复安装不重复包装（gateway 重载会再跑一次工厂）。"""
+    mod, ctx, adapter, gateway, hook = build()
+    batcher = FakeBatchingAdapter()
+    _install_bypass(mod, batcher)
+    first = type(batcher)._dispatch_inbound_event
+    _install_bypass(mod, batcher)
+    assert type(batcher)._dispatch_inbound_event is first, "不该包装第二次"
+
+
+@case
+def bypass_skipped_without_dispatch_seam():
+    """适配器没有 _dispatch_inbound_event（旧形态）：跳过安装，不炸。"""
+    mod, ctx, adapter, gateway, hook = build()
+
+    class _Bare:
+        pass
+
+    bare = _Bare()
+    _install_bypass(mod, bare)  # 不应抛异常
+    assert not hasattr(bare, "_dispatch_inbound_event")
 
 
 def main():

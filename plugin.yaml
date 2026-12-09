@@ -1,15 +1,20 @@
 name: feishu-new-topic
 label: Feishu New Topic
 kind: standalone
-version: 0.3.5
+version: 0.3.6
 description: >-
   飞书里用固定的「#new 」token（或口述「开启一个新话题」）= 在当条消息上开一条新话题
   （= 新 session）。关键差别：/new 是重置，会打断主会话里正在跑的任务并清空对话；
   #new 是另开一条车道，主会话里正在跑的活照跑不误。只有这两条规则，没有转义、没有例外；
   建话题失败时降级为普通消息并附一句提示。
+  2026-12-09（v0.3.6）：适配官方 feishu 插件的文本批处理 —— 触发词消息绕过批处理直接投递。
+  官方适配器只让 `/` 开头的命令绕过批处理，`#new` 以 `#` 开头必然被合并（连发两条 #new
+  只开一个话题、第二条被吞成正文，且话题锚点漂到最后一条消息），故加平台 handler 旁路。
   Feishu/Lark only: `#new ` (or a spoken phrase) opens a new topic on that message, which Hermes
   turns into a new session, leaving the running one untouched — unlike /new, which interrupts it.
   Two trigger rules, no escape syntax; degrades to a normal message with a note on failure.
+  v0.3.6: triggers bypass the official adapter's text batching (only `/`-commands did, and `#new`
+  starts with `#`, so two `#new` in a row merged into one topic with a drifted anchor).
 author: kai & 雪碧
 requires_hermes: ">=0.22"
 provides_hooks:
