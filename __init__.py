@@ -128,6 +128,43 @@ def _is_trigger_text(text) -> bool:
         return False
 
 
+def _should_bypass(event) -> bool:
+    """这条消息要不要走旁路：触发词文本，且**不带媒体**。
+
+    带媒体的消息（图片/文件/语音，caption 恰好是 ``#new …``）交回适配器走媒体批处理：
+    旁路会把这一条单独抽走，前面几张还在媒体批次里的图会落进**旧会话**，而用户的意思
+    是「这几张图 + 这句 #new」整体进新话题。媒体侧保持迁移后的原生行为，不算回退。
+    """
+    if not _is_trigger_text(getattr(event, "text", "") or ""):
+        return False
+    return not (getattr(event, "media_urls", None) or [])
+
+
+def _bypass_lock_for(adapter, key):
+    """``(event loop, batch key)`` 粒度的互斥锁；锁与事件循环绑定，换 loop 就重建。
+
+    锁要覆盖**整个 dispatch**（入批 / flush / 直投），不能只包触发词那一段：
+    只锁触发词路径时，普通消息 N 的入批与触发词的 flush 仍会交错，两个并发 ``#new``
+    实测仍倒置成 ``['普通消息N', '#new B', '#new A']``（同 key 的入批在锁外）。
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    locks = getattr(adapter, "_fnt_bypass_locks", None)
+    if not isinstance(locks, dict):
+        locks = {}
+        try:
+            adapter._fnt_bypass_locks = locks
+        except Exception:
+            return None
+    entry = locks.get(key)
+    if not isinstance(entry, tuple) or entry[0] != id(loop):
+        entry = (id(loop), asyncio.Lock())
+        locks[key] = entry
+    return entry[1]
+
+
 def _install_on_adapter(native, adapter):
     """给飞书适配器类包一层 ``_dispatch_inbound_event``，让触发词消息绕过文本批处理。"""
     try:
@@ -148,34 +185,64 @@ def _install_on_adapter(native, adapter):
 
 
 def _wrap_dispatch_inbound(original):
-    """触发词消息：先把同会话攒着的批次发出去（保顺序），再单独投递；其余原样走。"""
+    """整个 dispatch 按 batch key 串行：普通消息的入批、触发词的 flush + 直投互斥。
+
+    触发词跳过批处理直接投递，但它前面可能已有一条同会话的普通消息在等静默期 ——
+    先发掉那一条，否则顺序会变成「#new …」抢在它前面。
+    """
 
     async def _wrapped(self, event):
-        if not _is_trigger_text(getattr(event, "text", "") or ""):
-            return await original(self, event)
+        key_fn = getattr(self, "_text_batch_key", None)
+        pending = getattr(self, "_pending_text_batches", None)
+        if not (callable(key_fn) and isinstance(pending, dict)):
+            # 适配器形态不认识：不加锁，照原样走（触发词仍绕过批处理）。
+            return await _dispatch_trigger_or_original(self, event, original, locked=False)
 
-        # 触发词不进批处理，但它前面可能已经有一条同会话的普通消息在等静默期。
-        # 先发掉那一条，否则顺序会变成「#new …」抢在它前面。
         try:
-            flush_now = getattr(self, "_flush_text_batch_now", None)
-            key_fn = getattr(self, "_text_batch_key", None)
-            pending = getattr(self, "_pending_text_batches", None)
-            if callable(flush_now) and callable(key_fn) and isinstance(pending, dict) and pending:
-                key = key_fn(event)
-                if key in pending:
-                    await flush_now(key)
+            key = key_fn(event)
         except Exception:
-            logger.debug("[feishu-new-topic] pending batch flush failed", exc_info=True)
+            logger.debug("[feishu-new-topic] batch key failed; no serialization", exc_info=True)
+            return await _dispatch_trigger_or_original(self, event, original, locked=False)
 
-        direct = getattr(self, "_handle_message_with_guards", None) or getattr(
-            self, "handle_message", None
-        )
-        if not callable(direct):
-            return await original(self, event)
-        return await direct(event)
+        lock = _bypass_lock_for(self, key)
+        if lock is None:
+            return await _dispatch_trigger_or_original(self, event, original, locked=False)
 
-    _wrapped._fnt_wrapped = True
+        # 锁覆盖入批 / flush / 直投全段：同 key 的两条消息不会交错。
+        async with lock:
+            return await _dispatch_trigger_or_original(self, event, original, locked=True)
+
     return _wrapped
+
+
+async def _dispatch_trigger_or_original(adapter, event, original, *, locked: bool):
+    """触发词 → flush 排队批次后直投；其余原样交给适配器（进批处理）。"""
+    if not _should_bypass(event):
+        return await original(adapter, event)
+
+    direct = getattr(adapter, "_handle_message_with_guards", None) or getattr(
+        adapter, "handle_message", None
+    )
+    if not callable(direct):
+        return await original(adapter, event)
+
+    pending = getattr(adapter, "_pending_text_batches", None)
+    key_fn = getattr(adapter, "_text_batch_key", None)
+    if isinstance(pending, dict) and callable(key_fn):
+        try:
+            key = key_fn(event)
+        except Exception:
+            key = None
+        if key is not None and key in pending:
+            try:
+                await adapter._flush_text_batch_now(key)
+            except Exception:
+                # 适配器是 pop-then-dispatch：被 pop 的那条可能已丢。至少要让故障可见，
+                # 否则表现是「前面那条普通消息静默消失」。
+                logger.warning(
+                    "[feishu-new-topic] pending batch flush failed before a trigger", exc_info=True
+                )
+    return await direct(event)
 
 
 # --------------------------------------------------------------------------- #

@@ -441,6 +441,8 @@ class FakeBatchingAdapter:
         self.platform = Platform("feishu")
         self.dispatched = []          # 真正进管线的 event
         self._pending_text_batches = {}
+        self._chat_locks = {}
+        self.dispatch_delay = 0.0     # 用例可调大，制造 admission 挂起窗口
         self._next_thread = 0
 
     def _text_batch_key(self, event):
@@ -457,13 +459,22 @@ class FakeBatchingAdapter:
         existing.message_id = event.message_id
         existing.source.message_id = event.message_id
 
-    async def _flush_text_batch_now(self, key):
+    def _flush_text_batch_now(self, key):
+        """官方 base 的形态：同步方法，pop 后返回 awaitable（不是 async def）。"""
         event = self._pending_text_batches.pop(key, None)
-        if event is not None:
-            await self._handle_message_with_guards(event)
+        return self._dispatch_text_batch(event) if event is not None else asyncio.sleep(0)
+
+    async def _dispatch_text_batch(self, event):
+        await self._handle_message_with_guards(event)
 
     async def _handle_message_with_guards(self, event):
-        self.dispatched.append(event)
+        """复刻官方：per-chat lock + 一点 await（admission / busy-burst 会挂起）。"""
+        async with self._get_chat_lock(event.source.chat_id):
+            await asyncio.sleep(self.dispatch_delay)
+            self.dispatched.append(event)
+
+    def _get_chat_lock(self, chat_id):
+        return self._chat_locks.setdefault(chat_id, asyncio.Lock())
 
     async def handle_message(self, event):  # 兜底路径
         self.dispatched.append(event)
@@ -579,6 +590,50 @@ def bypass_skipped_without_dispatch_seam():
     bare = _Bare()
     _install_bypass(mod, bare)  # 不应抛异常
     assert not hasattr(bare, "_dispatch_inbound_event")
+
+
+@case
+def concurrent_triggers_keep_order():
+    """两个 #new 并发到达（真实入站每条独立成 task）：处理顺序不能倒置。
+
+    修复前：flush 与直投非原子，后到的那个看到批次已被 pop 走就直接直投、抢先拿到
+    chat lock，实测顺序是 ['普通消息N', '#new B', '#new A']。
+    """
+    mod, ctx, adapter, gateway, hook = build()
+    batcher = FakeBatchingAdapter()
+    batcher.dispatch_delay = 0.05
+    _install_bypass(mod, batcher)
+
+    async def drive():
+        await batcher._dispatch_inbound_event(FakeEvent("普通消息N", message_id="om_n"))
+        await asyncio.gather(
+            batcher._dispatch_inbound_event(FakeEvent("#new A", message_id="om_a")),
+            batcher._dispatch_inbound_event(FakeEvent("#new B", message_id="om_b")),
+        )
+
+    asyncio.run(drive())
+    texts = [e.text for e in batcher.dispatched]
+    assert texts == ["普通消息N", "#new A", "#new B"], texts
+    assert batcher._pending_text_batches == {}
+
+
+@case
+def trigger_with_media_stays_batched():
+    """caption 恰好是 #new 的图片消息：交回适配器走媒体批处理，不抽走。
+
+    抽走会让前面几张还在媒体批次里的图落进旧会话，而用户要的是「图 + 这句 #new」
+    整体进新话题。
+    """
+    mod, ctx, adapter, gateway, hook = build()
+    batcher = FakeBatchingAdapter()
+    _install_bypass(mod, batcher)
+
+    event = FakeEvent("#new 看这三张图", message_id="om_pic")
+    event.media_urls = ["/tmp/a.png"]
+    asyncio.run(batcher._dispatch_inbound_event(event))
+
+    assert batcher.dispatched == [], "带媒体的触发词不该被旁路抽走"
+    assert len(batcher._pending_text_batches) == 1, batcher._pending_text_batches
 
 
 def main():
